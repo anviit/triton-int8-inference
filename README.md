@@ -30,7 +30,7 @@ Blocked `QKᵀ` + online softmax + `V` accumulation in SRAM — no intermediate 
 
 ### 2. Weight-Only INT8 Linear
 
-Weights quantised to INT8 per output channel at load time, dequantised on the fly during forward pass.
+Weights quantised to INT8 per output channel at load time; a fused Triton kernel dequantises them in registers inside the GEMM.
 
 - ~2× weight memory reduction vs fp16 baseline (INT8 + per-row scale)
 - fp16 activations preserved — no activation quantisation error
@@ -69,30 +69,37 @@ Speedups range from **2.0× to 4.9×** (median of 1000 reps via `triton.testing.
 
 | Metric | PyTorch | Optimised | Delta |
 |--------|---------|-----------|-------|
-| Latency (GPU time, median) | 0.138 ms | 0.046 ms | **−66.7% (3.0× faster)** |
+| Latency (GPU time, median) | 0.138 ms | 0.037 ms | **−73% (3.7× faster)** |
 | Peak VRAM | 16.40 MB | 10.11 MB | **−38.3%** |
 
-**3.0× faster (median GPU time) with 38.3% less peak VRAM** on the 6 GB RTX 4050 Laptop. (Back-to-back wall-clock timing of this tiny block is CPU-launch-bound and swings between ~1× and ~2.5× run to run, so `block_bench.py` reports `do_bench` GPU-time medians.) The VRAM drop is almost entirely the attention path no longer materialising the T×T score matrix: at D=64 the linear layer's weights are only 4 KB, so INT8 weight storage contributes nothing measurable at this size.
+**3.7× faster (median GPU time) with 38.3% less peak VRAM** on the 6 GB RTX 4050 Laptop. (Back-to-back wall-clock timing of this tiny block is CPU-launch-bound and swings run to run, so `block_bench.py` reports `do_bench` GPU-time medians.) The VRAM drop is the attention path no longer materialising the T×T score matrix: at D=64 the linear layer's weights are only 4 KB, so INT8 weight storage contributes nothing measurable at this size.
 
 Per-block CUDA kernel time from `profiler/profile_block.py` (single forward, after warmup; RTX 4050 Laptop):
 
-| | PyTorch block (102.9 µs total) | Optimised block (44.0 µs total) |
+| | PyTorch block (102.9 µs total) | Optimised block (29.2 µs total) |
 |---|---|---|
-| Top kernels | `triu_tril` causal mask 18.5 µs (17.9%) · `softmax` 15.9 µs (15.5%) · fp16 GEMMs 14.2 + 13.9 µs · copies 15.0 µs | **`attention_kernel` 34.4 µs (78.2%)** · fp16 GEMM (linear) 5.5 µs (12.6%) · INT8→fp16 cast 2.1 µs (4.7%) |
+| Top kernels | `triu_tril` causal mask 18.5 µs (17.9%) · `softmax` 15.9 µs (15.5%) · fp16 GEMMs 14.2 + 13.9 µs · copies 15.0 µs | **`attention_kernel` 26.0 µs (89%)** · fused `_quant_matmul_kernel` (linear) 3.2 µs (11%) |
 
-GPU kernel time falls **2.3×** (102.9 → 44.0 µs). The Triton attention kernel is a single dispatch with no materialised T×T matrix, whereas the PyTorch path allocates and fills a full T×T mask (`triu_tril`), runs two matmuls and a softmax.
+GPU kernel time falls **3.5×** (102.9 → 29.2 µs). The Triton attention kernel is a single dispatch with no materialised T×T matrix, whereas the PyTorch path allocates and fills a full T×T mask (`triu_tril`), runs two matmuls and a softmax. The INT8 linear is one fused kernel, with no separate dequant/cast pass.
 
-### INT8 weight-only Linear (`QuantLinear`)
+### Fused INT8 dequant + GEMM (`kernels/quant_matmul.py`)
 
-Weights are stored as INT8 with a per-row scale and dequantised to **fp16** at call time, followed by an fp16 GEMM. The dequant is **not fused** with the GEMM, so it trades speed for memory (`benchmarks/quant_linear_bench.py`, median, RTX 4050 Laptop):
+`QuantLinear` stores weights as INT8 with a per-output-channel scale. With per-row scales, `y[m,n] = scale[n] · Σₖ x[m,k]·q[n,k]`, so the dequantisation factors out of the K-sum: the Triton kernel casts each INT8 weight tile to fp16 **in registers**, accumulates in fp32 with `tl.dot`, and applies `scale[n]` once in the epilogue. The fp16 weight matrix is never materialised, so the kernel reads **half the weight bytes** of an fp16 Linear. Tile sizes are autotuned per shape. Results (`benchmarks/quant_linear_bench.py`, median, RTX 4050 Laptop):
 
-| Layer (in×out) | fp16 weights | INT8 weights | Latency vs fp16 Linear (M=1 / M=512) | Rel. error |
-|---|---|---|---|---|
-| 2048×2048 | 8.39 MB | 4.20 MB | 2.6× / 1.7× slower | 0.8% |
-| 4096×4096 | 33.55 MB | 16.79 MB | 3.9× / 2.1× slower | 0.9% |
-| 4096×11008 | 90.18 MB | 45.11 MB | 4.4× / 2.1× slower | 0.9% |
+| Layer (in×out) | M | fp16 Linear | Unfused INT8 | **Fused INT8** | Fused vs fp16 |
+|---|---|---|---|---|---|
+| 2048×2048 | 1 | 0.070 ms | 0.178 ms | **0.039 ms** | **1.79×** |
+| 2048×2048 | 512 | 0.196 ms | 0.338 ms | 0.176 ms | 1.11× |
+| 4096×4096 | 1 | 0.220 ms | 0.857 ms | **0.130 ms** | **1.69×** |
+| 4096×4096 | 16 | 0.258 ms | 0.943 ms | **0.132 ms** | **1.95×** |
+| 4096×4096 | 512 | 0.663 ms | 1.357 ms | 0.727 ms | 0.91× |
+| 4096×11008 | 1 | 0.518 ms | 2.295 ms | **0.334 ms** | **1.55×** |
+| 4096×11008 | 512 | 1.738 ms | 3.573 ms | 1.917 ms | 0.91× |
 
-So INT8 halves resident weight memory at under 1% error, but is currently a memory feature, not a speed feature. A fused dequant+GEMM Triton kernel (as in Marlin/GPTQ-triton) is the next step to turn the 2× smaller weights into faster decode.
+- **Decode (M=1–16) is memory-bound**, so reading half the bytes gives **1.55–1.95× over fp16** (cuBLAS), and 4–7× over the naive unfused INT8 path.
+- **Large M (prefill) is compute-bound**: the fused kernel is within ~10% of fp16 (0.91–1.11×); the memory saving doesn't buy speed there.
+- Weight memory is **2× smaller** (e.g. 33.55 → 16.79 MB at 4096×4096) at **<1% relative error** vs the fp16 layer (0.9%; the kernel itself matches an exact dequantisation to 2e-4).
+- `QuantLinear.forward_unfused` keeps the simple dequant-then-GEMM reference path for comparison.
 
 ---
 

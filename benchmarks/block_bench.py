@@ -6,7 +6,7 @@ wall-clock loop is CPU-launch-bound for a block this small and varies 1-2.5x
 run to run on a laptop). Peak VRAM is measured separately.
 
 Typical result (B=2, H=8, seq=256, D=64, RTX 4050 Laptop):
-  Latency: ~0.143 ms -> ~0.046 ms  (~3.1x faster)
+  Latency: ~0.138 ms -> ~0.037 ms  (~3.7x faster)
   VRAM:    16.40 MB  -> 10.11 MB   (-38.3%)
 """
 
