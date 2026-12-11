@@ -32,7 +32,7 @@ Blocked `QKᵀ` + online softmax + `V` accumulation in SRAM — no intermediate 
 
 Weights quantised to INT8 per output channel at load time, dequantised on the fly during forward pass.
 
-- ~4× weight memory reduction vs fp16 baseline
+- ~2× weight memory reduction vs fp16 baseline (INT8 + per-row scale)
 - fp16 activations preserved — no activation quantisation error
 - Per-output-channel scaling: `scale = max(|W|, axis=1) / 127`
 
@@ -93,20 +93,6 @@ Weights are stored as INT8 with a per-row scale and dequantised to **fp16** at c
 | 4096×11008 | 90.18 MB | 45.11 MB | 4.4× / 2.1× slower | 0.9% |
 
 So INT8 halves resident weight memory at under 1% error, but is currently a memory feature, not a speed feature. A fused dequant+GEMM Triton kernel (as in Marlin/GPTQ-triton) is the next step to turn the 2× smaller weights into faster decode.
-
----|---|---|
-| Top kernels | `triu_tril` causal mask 18.4 µs (17.7%) · `softmax` 16.1 µs (15.6%) · fp16 GEMMs 14.3 + 14.1 + 5.5 µs · copies 14.9 µs | **`attention_kernel` 34.6 µs (57.5%)** · `sgemm` (linear) 12.7 µs (21.2%) · INT8→float cast 7.6 µs (12.6%) |
-
-GPU kernel time falls **1.7×** (103.7 → 60.1 µs); wall-clock latency falls ~2× because fewer kernel launches also cut CPU-side overhead. The Triton attention kernel is a single dispatch with no materialised T×T matrix, whereas the PyTorch path allocates and fills a full T×T mask (`triu_tril`), runs two matmuls and a softmax.
-
-**Note on the INT8 linear:** weights are *stored* as INT8 (half the bytes of fp16), but `QuantLinear.forward` dequantizes them to fp32 and runs an fp32 matmul (hence `sgemm` and the cast above). So this is weight-storage compression, not an INT8 compute path, and the dequantised fp32 weight exists transiently during the forward pass.
-
----|---|---|
-| Total GPU kernel time | 103.7 µs | 60.1 µs (**1.7× less**) |
-| Attention | `triu` mask 18.4 µs + `softmax` 16.1 µs + 2 batched GEMMs ≈ 28 µs + copies | **one** `attention_kernel`: 34.6 µs (57%) |
-| Linear | fp16 GEMM 14.1 µs | `ampere_sgemm` 12.7 µs (21%) + dequant cast 7.6 µs (13%) |
-
-The Triton attention kernel is a single dispatch with no materialised T×T matrix. The PyTorch path allocates and fills a full T×T mask (`triu_tril_kernel`), runs two matmuls and a softmax, all hitting HBM repeatedly. GPU kernel time falls 1.7×; wall-clock latency falls ~2× because fewer launches also cut CPU-side overhead.
 
 ---
 
@@ -204,7 +190,7 @@ python profiler/profile_block.py             # outputs profiler/mini_block_trace
 Avoids materialising the full `T × T` score matrix in HBM. Each tile of scores is computed, the running max and normaliser are updated incrementally (numerically stable), and the output accumulator is corrected — identical to the core algorithm in FlashAttention (Dao et al., 2022). The profiler confirms this: `aten::triu` (causal mask allocation) appears only in the PyTorch path and consumes 11.4% of CUDA time — entirely absent from the Triton path.
 
 **Why weight-only INT8, not activation quantisation?**
-Activation quantisation requires per-token dynamic range estimation and is sensitive to outlier activations — a known problem in LLMs. Weight-only quantisation is static, cheap at runtime, and loses only ~0.5–1% accuracy on standard benchmarks while cutting weight memory by ~4×.
+Activation quantisation requires per-token dynamic range estimation and is sensitive to outlier activations — a known problem in LLMs. Weight-only quantisation is static, cheap at runtime, and loses only ~0.5–1% accuracy on standard benchmarks while cutting weight memory by ~2× vs fp16.
 
 **Why not fuse dequant+GEMM?**
 The dequant path (`qweight.float() * scale → x.float() @ w.T`) is unfused — `aten::copy_` (18.2% of CUDA time) is the cast overhead. A production fix integrates dequant into the GEMM kernel (GPTQ-triton, Marlin), eliminating this entirely. That is the logical next step.
