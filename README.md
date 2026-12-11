@@ -42,27 +42,26 @@ Weights quantised to INT8 per output channel at load time, dequantised on the fl
 
 ### Attention Kernel — Triton vs PyTorch
 
-> Benchmarked on **RTX 4060 (6 GB VRAM, Ada Lovelace)** — the target deployment hardware.
+> Benchmarked on **RTX 4050 Laptop (6 GB VRAM, Ada Lovelace)** — the target deployment hardware.
 > CUDA Events, 100 iterations, fp16.
 
 | Batch | Heads | Seq Len | PyTorch (ms) | Triton (ms) | Speedup | VRAM: PyTorch | VRAM: Triton |
 |-------|-------|---------|-------------|------------|---------|--------------|-------------|
-| 1 | 4 | 128 | 0.1274 | 0.0301 | **4.23×** | 9.18 MB | 8.78 MB |
-| 1 | 4 | 256 | 0.1359 | 0.0247 | **5.50×** | 10.75 MB | 9.04 MB |
-| 1 | 4 | 512 | 0.1347 | 0.0677 | **1.99×** | 16.65 MB | 9.57 MB |
-| 1 | 8 | 128 | 0.1337 | 0.0193 | **6.92×** | 9.83 MB | 9.04 MB |
-| 1 | 8 | 256 | 0.2016 | 0.0425 | **4.75×** | 12.98 MB | 9.57 MB |
-| 1 | 8 | 512 | 0.2130 | 0.1200 | **1.77×** | 24.77 MB | 10.62 MB |
-| 2 | 4 | 128 | 0.1430 | 0.0236 | **6.05×** | 9.83 MB | 9.04 MB |
-| 2 | 4 | 256 | 0.1330 | 0.0237 | **5.62×** | 12.98 MB | 9.57 MB |
-| 2 | 4 | 512 | 0.2062 | 0.0676 | **3.05×** | 24.77 MB | 10.62 MB |
-| 2 | 8 | 128 | 0.3702 | 0.0215 | **17.23×** | 11.14 MB | 9.57 MB |
-| 2 | 8 | 256 | 0.1682 | 0.0406 | **4.14×** | 17.43 MB | 10.62 MB |
-| 2 | 8 | 512 | 0.5204 | 0.1016 | **5.12×** | 41.03 MB | 12.71 MB |
+| 1 | 4 | 128 | 0.0328 | 0.0133 | **2.46×** | 9.18 MB | 8.78 MB |
+| 1 | 4 | 256 | 0.0502 | 0.0225 | **2.23×** | 10.75 MB | 9.04 MB |
+| 1 | 4 | 512 | 0.1126 | 0.0563 | **2.00×** | 16.65 MB | 9.57 MB |
+| 1 | 8 | 128 | 0.0399 | 0.0143 | **2.79×** | 9.83 MB | 9.04 MB |
+| 1 | 8 | 256 | 0.0707 | 0.0317 | **2.23×** | 12.98 MB | 9.57 MB |
+| 1 | 8 | 512 | 0.2094 | 0.0952 | **2.20×** | 24.77 MB | 10.62 MB |
+| 2 | 4 | 128 | 0.0369 | 0.0133 | **2.77×** | 9.83 MB | 9.04 MB |
+| 2 | 4 | 256 | 0.0758 | 0.0225 | **3.36×** | 12.98 MB | 9.57 MB |
+| 2 | 4 | 512 | 0.2079 | 0.0553 | **3.76×** | 24.77 MB | 10.62 MB |
+| 2 | 8 | 128 | 0.0553 | 0.0143 | **3.86×** | 11.14 MB | 9.57 MB |
+| 2 | 8 | 256 | 0.1178 | 0.0317 | **3.71×** | 17.43 MB | 10.62 MB |
+| 2 | 8 | 512 | 0.4710 | 0.0952 | **4.95×** | 41.03 MB | 12.71 MB |
 
-Peak speedup: **17.23×** at B=2, H=8, seq=128. At B=2, H=8, seq=512: VRAM drops from **41.0 MB → 12.7 MB (3.2× reduction)** — the primary benefit at longer sequences on constrained hardware.
+Speedups range from **2.0× to 4.9×** (median of 1000 reps via `triton.testing.do_bench`; larger batch and sequence gain more). At B=2, H=8, seq=512: VRAM drops from **41.0 MB → 12.7 MB (3.2× reduction)** — the primary benefit at longer sequences on constrained hardware.
 
-The speedups here exceed those on higher-end hardware (RTX 5000 Ada, 32 GB) because memory pressure is more severe on 6 GB — the Triton kernel's SRAM tiling advantage is amplified when HBM bandwidth is the bottleneck.
 
 ---
 
@@ -70,10 +69,10 @@ The speedups here exceed those on higher-end hardware (RTX 5000 Ada, 32 GB) beca
 
 | Metric | PyTorch | Optimised | Delta |
 |--------|---------|-----------|-------|
-| Latency | 0.7453 ms | 0.1275 ms | **−82.9% (5.84× faster)** |
+| Latency | 0.1352 ms | 0.0645 ms | **−52.3% (2.1× faster)** |
 | Peak VRAM | 16.40 MB | 11.69 MB | **−28.7%** |
 
-**5.84× faster end-to-end** with **28.7% less VRAM** on the 6 GB RTX 4060. Both gains compound: Triton attention eliminates HBM round-trips, INT8 weight compression halves the linear layer's memory footprint.
+**~2× faster end-to-end** (1.9–2.1× across runs) with **28.7% less VRAM** on the 6 GB RTX 4050 Laptop. Both gains compound: Triton attention eliminates HBM round-trips, INT8 weight compression halves the linear layer's memory footprint.
 
 The profiler trace confirms the kernel breakdown:
 
@@ -95,7 +94,7 @@ The Triton attention kernel dispatches once and uses no intermediate buffers. Th
 | Tiled attention in SRAM | FlashAttention — used in vLLM, HuggingFace, llama.cpp |
 | INT8 weight-only quantisation | GPTQ, AWQ weight-only quant for 4/8-bit inference |
 | Causal mask in-kernel | Standard in all autoregressive inference engines |
-| 6 GB VRAM target | RTX 4060, 3060, laptop GPUs — the edge deployment reality |
+| 6 GB VRAM target | RTX 4050/4060, 3060, laptop GPUs — the edge deployment reality |
 
 ---
 
@@ -152,7 +151,7 @@ pip install torch triton nvtx
 pip install -e .    # makes kernels/ and models/ importable from anywhere in the repo
 ```
 
-Requires a CUDA-capable NVIDIA GPU (Ampere or newer). Benchmarks run on RTX 4060 (6 GB, Ada Lovelace).
+Requires a CUDA-capable NVIDIA GPU (Ampere or newer). Benchmarks run on RTX 4050 Laptop (6 GB, Ada Lovelace).
 
 ---
 

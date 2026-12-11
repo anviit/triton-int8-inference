@@ -1,4 +1,5 @@
 import torch
+import triton.testing
 import json
 from pathlib import Path
 
@@ -33,26 +34,16 @@ def torch_attention(q, k, v):
 # Benchmark helper
 # -----------------------------
 def benchmark(fn, q, k, v):
-    # warmup
-    for _ in range(10):
-        fn(q, k, v)
-
+    """Median latency (ms) via triton.testing.do_bench, plus peak VRAM (MB)."""
     torch.cuda.reset_peak_memory_stats()
     torch.cuda.synchronize()
-
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-
-    start.record()
-    for _ in range(ITERS):
-        fn(q, k, v)
-    end.record()
-
+    fn(q, k, v)
     torch.cuda.synchronize()
-
-    latency_ms = start.elapsed_time(end) / ITERS
     peak_vram_mb = torch.cuda.max_memory_allocated() / 1e6
 
+    latency_ms = triton.testing.do_bench(
+        lambda: fn(q, k, v), warmup=200, rep=1000, return_mode="median"
+    )
     return latency_ms, peak_vram_mb
 
 
