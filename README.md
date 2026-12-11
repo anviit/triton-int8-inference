@@ -72,7 +72,7 @@ Speedups range from **2.0× to 4.9×** (median of 1000 reps via `triton.testing.
 | Latency | 0.1352 ms | 0.0645 ms | **−52.3% (2.1× faster)** |
 | Peak VRAM | 16.40 MB | 11.69 MB | **−28.7%** |
 
-**~2× faster end-to-end** (1.9–2.1× across runs) with **28.7% less VRAM** on the 6 GB RTX 4050 Laptop. The speedup comes almost entirely from the Triton attention kernel; the VRAM saving comes from not materialising the T×T score matrix, plus INT8 weight storage.
+**~2× faster end-to-end** (1.9–2.1× across runs) with **28.7% less VRAM** on the 6 GB RTX 4050 Laptop. The profile below shows the saving is concentrated in the attention path (no T×T mask/softmax passes); the VRAM drop is consistent with not materialising the T×T score matrix, plus INT8 weight storage (no per-component ablation was run).
 
 Per-block CUDA kernel time from `profiler/profile_block.py` (single forward, after warmup; RTX 4050 Laptop):
 
