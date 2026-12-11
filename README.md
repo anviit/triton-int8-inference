@@ -72,18 +72,24 @@ Speedups range from **2.0× to 4.9×** (median of 1000 reps via `triton.testing.
 | Latency | 0.1352 ms | 0.0645 ms | **−52.3% (2.1× faster)** |
 | Peak VRAM | 16.40 MB | 11.69 MB | **−28.7%** |
 
-**~2× faster end-to-end** (1.9–2.1× across runs) with **28.7% less VRAM** on the 6 GB RTX 4050 Laptop. Both gains compound: Triton attention eliminates HBM round-trips, INT8 weight compression halves the linear layer's memory footprint.
+**~2× faster end-to-end** (1.9–2.1× across runs) with **28.7% less VRAM** on the 6 GB RTX 4050 Laptop. The speedup comes almost entirely from the Triton attention kernel; the VRAM saving comes from not materialising the T×T score matrix, plus INT8 weight storage.
 
-The profiler trace confirms the kernel breakdown:
+Per-block CUDA kernel time from `profiler/profile_block.py` (single forward, after warmup; RTX 4050 Laptop):
 
-```
-attention_kernel    37.0 µs   21.1%   (single fused Triton dispatch — no materialised T×T matrix)
-aten::bmm           30.9 µs   17.6%   (PyTorch baseline matmuls)
-aten::copy_         31.9 µs   18.2%   (INT8 dequant cast)
-aten::triu          20.0 µs   11.4%   (causal mask allocation in PyTorch path)
-```
+| | PyTorch block (103.7 µs total) | Optimised block (60.1 µs total) |
+|---|---|---|
+| Top kernels | `triu_tril` causal mask 18.4 µs (17.7%) · `softmax` 16.1 µs (15.6%) · fp16 GEMMs 14.3 + 14.1 + 5.5 µs · copies 14.9 µs | **`attention_kernel` 34.6 µs (57.5%)** · `sgemm` (linear) 12.7 µs (21.2%) · INT8→float cast 7.6 µs (12.6%) |
 
-The Triton attention kernel dispatches once and uses no intermediate buffers. The PyTorch path allocates and fills a full T×T matrix (`aten::triu`), runs two separate matmuls, and a softmax — all hitting HBM repeatedly.
+GPU kernel time falls **1.7×** (103.7 → 60.1 µs); wall-clock latency falls ~2× because fewer kernel launches also cut CPU-side overhead. The Triton attention kernel is a single dispatch with no materialised T×T matrix, whereas the PyTorch path allocates and fills a full T×T mask (`triu_tril`), runs two matmuls and a softmax.
+
+**Note on the INT8 linear:** weights are *stored* as INT8 (half the bytes of fp16), but `QuantLinear.forward` dequantizes them to fp32 and runs an fp32 matmul (hence `sgemm` and the cast above). So this is weight-storage compression, not an INT8 compute path, and the dequantised fp32 weight exists transiently during the forward pass.
+
+---|---|---|
+| Total GPU kernel time | 103.7 µs | 60.1 µs (**1.7× less**) |
+| Attention | `triu` mask 18.4 µs + `softmax` 16.1 µs + 2 batched GEMMs ≈ 28 µs + copies | **one** `attention_kernel`: 34.6 µs (57%) |
+| Linear | fp16 GEMM 14.1 µs | `ampere_sgemm` 12.7 µs (21%) + dequant cast 7.6 µs (13%) |
+
+The Triton attention kernel is a single dispatch with no materialised T×T matrix. The PyTorch path allocates and fills a full T×T mask (`triu_tril_kernel`), runs two matmuls and a softmax, all hitting HBM repeatedly. GPU kernel time falls 1.7×; wall-clock latency falls ~2× because fewer launches also cut CPU-side overhead.
 
 ---
 
