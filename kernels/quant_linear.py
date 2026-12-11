@@ -7,9 +7,11 @@ Quantisation scheme: per-output-channel symmetric INT8.
   qweight = round(W / scale)
 
 Forward: dequantise weights on the fly, then matmul with fp16 activations.
-Tradeoff: dequant is not fused with GEMM — latency is neutral vs fp16 baseline,
-but weight memory is reduced ~4×. A fused dequant+GEMM kernel (Marlin, GPTQ-triton)
-would recover latency at the cost of implementation complexity.
+Weights are stored as INT8 (2x smaller than fp16, plus a small per-row scale).
+Dequantisation to fp16 is NOT fused with the GEMM: it materialises a transient fp16
+copy of the weight each call, so latency is slower than a plain fp16 Linear while
+resident weight memory is ~2x lower. A fused dequant+GEMM kernel (Marlin,
+GPTQ-triton) would recover the latency at the cost of implementation complexity.
 """
 
 import torch
@@ -40,7 +42,6 @@ class QuantLinear(nn.Module):
         x: [..., in_features]  (fp16)
         returns: [..., out_features]  (fp16)
         """
-        # Dequantise: INT8 → fp32, then scale
-        w = self.qweight.float() * self.scale  # [out, in]
-        out = x.float() @ w.T                  # [..., out]
-        return out.to(x.dtype)
+        # Dequantise: INT8 → fp16 (INT8 values are exact in fp16), then scale
+        w = self.qweight.to(x.dtype) * self.scale.to(x.dtype)  # [out, in]
+        return x @ w.T                                         # [..., out], fp16 GEMM

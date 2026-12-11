@@ -69,15 +69,32 @@ Speedups range from **2.0× to 4.9×** (median of 1000 reps via `triton.testing.
 
 | Metric | PyTorch | Optimised | Delta |
 |--------|---------|-----------|-------|
-| Latency | 0.1352 ms | 0.0645 ms | **−52.3% (2.1× faster)** |
-| Peak VRAM | 16.40 MB | 11.69 MB | **−28.7%** |
+| Latency (GPU time, median) | 0.138 ms | 0.046 ms | **−66.7% (3.0× faster)** |
+| Peak VRAM | 16.40 MB | 10.11 MB | **−38.3%** |
 
-**~2× faster end-to-end** (1.9–2.1× across runs) with **28.7% less VRAM** on the 6 GB RTX 4050 Laptop. The profile below shows the saving is concentrated in the attention path (no T×T mask/softmax passes); the VRAM drop is consistent with not materialising the T×T score matrix, plus INT8 weight storage (no per-component ablation was run).
+**3.0× faster (median GPU time) with 38.3% less peak VRAM** on the 6 GB RTX 4050 Laptop. (Back-to-back wall-clock timing of this tiny block is CPU-launch-bound and swings between ~1× and ~2.5× run to run, so `block_bench.py` reports `do_bench` GPU-time medians.) The VRAM drop is almost entirely the attention path no longer materialising the T×T score matrix: at D=64 the linear layer's weights are only 4 KB, so INT8 weight storage contributes nothing measurable at this size.
 
 Per-block CUDA kernel time from `profiler/profile_block.py` (single forward, after warmup; RTX 4050 Laptop):
 
-| | PyTorch block (103.7 µs total) | Optimised block (60.1 µs total) |
+| | PyTorch block (102.9 µs total) | Optimised block (44.0 µs total) |
 |---|---|---|
+| Top kernels | `triu_tril` causal mask 18.5 µs (17.9%) · `softmax` 15.9 µs (15.5%) · fp16 GEMMs 14.2 + 13.9 µs · copies 15.0 µs | **`attention_kernel` 34.4 µs (78.2%)** · fp16 GEMM (linear) 5.5 µs (12.6%) · INT8→fp16 cast 2.1 µs (4.7%) |
+
+GPU kernel time falls **2.3×** (102.9 → 44.0 µs). The Triton attention kernel is a single dispatch with no materialised T×T matrix, whereas the PyTorch path allocates and fills a full T×T mask (`triu_tril`), runs two matmuls and a softmax.
+
+### INT8 weight-only Linear (`QuantLinear`)
+
+Weights are stored as INT8 with a per-row scale and dequantised to **fp16** at call time, followed by an fp16 GEMM. The dequant is **not fused** with the GEMM, so it trades speed for memory (`benchmarks/quant_linear_bench.py`, median, RTX 4050 Laptop):
+
+| Layer (in×out) | fp16 weights | INT8 weights | Latency vs fp16 Linear (M=1 / M=512) | Rel. error |
+|---|---|---|---|---|
+| 2048×2048 | 8.39 MB | 4.20 MB | 2.6× / 1.7× slower | 0.8% |
+| 4096×4096 | 33.55 MB | 16.79 MB | 3.9× / 2.1× slower | 0.9% |
+| 4096×11008 | 90.18 MB | 45.11 MB | 4.4× / 2.1× slower | 0.9% |
+
+So INT8 halves resident weight memory at under 1% error, but is currently a memory feature, not a speed feature. A fused dequant+GEMM Triton kernel (as in Marlin/GPTQ-triton) is the next step to turn the 2× smaller weights into faster decode.
+
+---|---|---|
 | Top kernels | `triu_tril` causal mask 18.4 µs (17.7%) · `softmax` 16.1 µs (15.6%) · fp16 GEMMs 14.3 + 14.1 + 5.5 µs · copies 14.9 µs | **`attention_kernel` 34.6 µs (57.5%)** · `sgemm` (linear) 12.7 µs (21.2%) · INT8→float cast 7.6 µs (12.6%) |
 
 GPU kernel time falls **1.7×** (103.7 → 60.1 µs); wall-clock latency falls ~2× because fewer kernel launches also cut CPU-side overhead. The Triton attention kernel is a single dispatch with no materialised T×T matrix, whereas the PyTorch path allocates and fills a full T×T mask (`triu_tril`), runs two matmuls and a softmax.

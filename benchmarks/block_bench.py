@@ -1,42 +1,35 @@
 """
 End-to-end mini block benchmark: TorchMiniBlock vs OptimizedMiniBlock.
 
-Result (B=2, H=8, seq=256, D=64):
-  Latency: 0.2026 ms → 0.0958 ms  (-52.7%, 2.1× faster)
-  VRAM:    16.40 MB  → 11.69 MB   (-28.7%)
+Latency is the median GPU time from triton.testing.do_bench (a back-to-back
+wall-clock loop is CPU-launch-bound for a block this small and varies 1-2.5x
+run to run on a laptop). Peak VRAM is measured separately.
 
-Both Triton attention and INT8 weight compression contribute.
-The dequant cast (aten::copy_) is visible in the profiler trace but
-does not eliminate the attention gain at this config.
+Typical result (B=2, H=8, seq=256, D=64, RTX 4050 Laptop):
+  Latency: ~0.143 ms -> ~0.046 ms  (~3.1x faster)
+  VRAM:    16.40 MB  -> 10.11 MB   (-38.3%)
 """
 
 import torch
+import triton.testing
 from models.mini_block import TorchMiniBlock, OptimizedMiniBlock
 
 
-ITERS = 100
 
 
 def benchmark(model: torch.nn.Module, x: torch.Tensor) -> tuple[float, float]:
-    # Warmup
-    for _ in range(10):
+    for _ in range(10):  # warmup (Triton JIT compile)
         model(x)
 
+    torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
+    model(x)
     torch.cuda.synchronize()
-
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-
-    start.record()
-    for _ in range(ITERS):
-        model(x)
-    end.record()
-
-    torch.cuda.synchronize()
-
-    latency_ms = start.elapsed_time(end) / ITERS
     peak_vram_mb = torch.cuda.max_memory_allocated() / 1e6
+
+    latency_ms = triton.testing.do_bench(
+        lambda: model(x), warmup=200, rep=1000, return_mode="median"
+    )
     return latency_ms, peak_vram_mb
 
 
